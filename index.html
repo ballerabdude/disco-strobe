@@ -87,8 +87,8 @@ button:focus-visible,.filebtn:focus-within,input:focus-visible{outline:3px solid
 const $ = id => document.getElementById(id);
 const stage = $('stage'), bar = $('bar');
 const FLASH_MS = 55;
-let ctx, analyser, buf, stream, audioEl, audioUrl, mode = null, raf = 0;
-let lastFlash = 0, avg = 0, hue = 0, flashColor = '#fff', hideTimer, wake;
+let ctx, analyser, buf, fbuf, det, stream, audioEl, audioUrl, mode = null, raf = 0;
+let lastFlash = 0, hue = 0, flashColor = '#fff', hideTimer, wake, baseStatus = '', songName = '';
 
 function note(msg){ const n = $('note'); n.textContent = msg; n.hidden = false; }
 
@@ -103,9 +103,182 @@ function makeContext(){
   if (!AC) throw new Error('no audio');
   ctx = new AC();
   analyser = ctx.createAnalyser();
-  analyser.fftSize = 1024;
+  analyser.fftSize = 2048;
   analyser.smoothingTimeConstant = 0;
-  buf = new Uint8Array(analyser.fftSize);
+  buf = new Float32Array(analyser.fftSize);
+  fbuf = new Float32Array(analyser.frequencyBinCount);
+}
+
+/* Beat tracking, in three stages:
+   1. Onsets: log-compressed spectral flux (kick band weighted up) against an adaptive
+      median + deviation threshold, with peak picking.
+   2. Tempo: histogram of inter-onset intervals over the last 10 s, folded into 70-180 BPM.
+   3. Beat lock: once the tempo is stable, flashes follow a predicted beat grid that each
+      heard onset nudges back into phase. Predicted beats keep the strobe on time (no
+      analysis lag) and carry it through quiet bars; the lock drops when beats stop landing.
+   All times are seconds on the requestAnimationFrame clock. */
+function newDetector(m){
+  const sr = ctx.sampleRate, bin = sr / analyser.fftSize, n = fbuf.length;
+  const lowA = Math.max(1, Math.round(35 / bin)), lowB = Math.round(180 / bin);
+  return {
+    lowA, lowB, highB: Math.min(n, Math.round(8000 / bin)), prevL: new Float32Array(n),
+    lag: analyser.fftSize / 2 / sr,                                    // window centre is this far back
+    out: m === 'file' ? (ctx.outputLatency || 0) + (ctx.baseLatency || 0) : 0, // speaker delay
+    lastT: 0, frames: 0, hist: [], o1: 0, o2: 0, t1: 0, thr1: 0, loud1: false,
+    onsets: [], lastOnset: -1, tempoAt: 0, period: 0, stable: 0,
+    locked: false, lastBeat: 0, nextBeat: 0, confirmed: true, hit: 0, beatStr: 2, queue: [], lastFire: 0
+  };
+}
+
+function analyse(now){
+  const d = det;
+  if (now - d.lastT < 0.015) return;   // ~60 analyses/s even on 120 Hz screens
+  d.lastT = now;
+
+  analyser.getFloatTimeDomainData(buf);
+  let e = 0;
+  for (let i = 0; i < buf.length; i++) e += buf[i] * buf[i];
+  const loud = Math.sqrt(e / buf.length) > 0.006;
+
+  analyser.getFloatFrequencyData(fbuf);
+  let low = 0, high = 0;
+  for (let i = d.lowA; i < d.highB; i++) {
+    const db = fbuf[i];
+    const L = db > -160 ? Math.log1p(100 * Math.pow(10, db / 20)) : 0;
+    const diff = L - d.prevL[i];
+    d.prevL[i] = L;
+    if (diff > 0) { if (i < d.lowB) low += diff; else high += diff; }
+  }
+  if (d.frames++ === 0) return;
+  const o = 0.65 * low / (d.lowB - d.lowA) + 0.35 * high / (d.highB - d.lowB);
+
+  d.hist.push(o);
+  if (d.hist.length > 90) d.hist.shift();   // ~1.5 s
+  const s = d.hist.slice().sort((a, b) => a - b), med = s[s.length >> 1];
+  let dev = 0;
+  for (const v of d.hist) dev += Math.abs(v - med);
+  dev = 1.25 * dev / d.hist.length;
+  const sens = Number($('sens').value);       // 1..10
+  // a hit must stand out from the recent spread AND be a clear multiple of the background
+  // flux, so steady noise, pads and room hum (tight spread) do not trigger flashes
+  const thr = Math.max(med + (3.2 - 0.25 * sens) * dev, med * (5.2 - 0.3 * sens)) + 1e-4;
+
+  // the previous frame is an onset if it is a local peak above its threshold
+  if (d.hist.length > 20 && d.loud1 && d.o1 > d.o2 && d.o1 >= o && d.o1 > d.thr1 && d.t1 - d.lastOnset > 0.1) {
+    d.lastOnset = d.t1;
+    onset(d.t1, d.o1 / d.thr1);
+  }
+  d.o2 = d.o1; d.o1 = o; d.t1 = now - d.lag; d.thr1 = thr; d.loud1 = loud;
+
+  if (now - d.tempoAt > 0.25) { d.tempoAt = now; updateTempo(now); }
+}
+
+function onset(t, strength){
+  const d = det;
+  d.onsets.push({t, s: Math.min(strength, 4)});
+  while (d.onsets[0].t < t - 10) d.onsets.shift();
+  if (!d.locked) { schedule(t); return; }
+  const tol = Math.max(0.04, 0.12 * d.period), early = t - d.nextBeat, late = t - d.lastBeat;
+  if (Math.abs(early) <= tol) {              // the coming beat, heard slightly ahead of the grid
+    const beat = d.nextBeat + 0.5 * early;
+    d.beatStr += 0.2 * (strength - d.beatStr);
+    emitBeat(t, true);
+    d.nextBeat = beat + d.period;
+  } else if (!d.confirmed && Math.abs(late) <= tol) {   // the beat just predicted, heard a little late
+    d.confirmed = true;
+    d.hit = d.hit * 0.8 + 0.2;
+    d.beatStr += 0.2 * (strength - d.beatStr);
+    d.nextBeat += 0.5 * late;
+  } else if (strength > Math.max(3, 1.5 * d.beatStr)) {
+    schedule(t);                             // only a hit clearly bigger than the beats flashes off the grid
+  }
+}
+
+function emitBeat(t, heard){
+  const d = det;
+  if (!d.confirmed) d.hit *= 0.8;            // the last predicted beat never showed up
+  d.confirmed = heard;
+  if (heard) d.hit = d.hit * 0.8 + 0.2;
+  d.lastBeat = t;
+  schedule(t);
+}
+
+function tempoEstimate(){
+  const on = det.onsets;
+  if (on.length < 8) return 0;
+  const h = new Float32Array(111);           // 70..180 BPM in 1 BPM bins
+  for (let i = 0; i < on.length; i++) {
+    for (let j = i + 1; j < on.length; j++) {
+      let dt = on[j].t - on[i].t;
+      if (dt > 2.6) break;
+      if (dt < 0.25) continue;
+      while (dt > 60 / 70) dt /= 2;
+      while (dt < 60 / 180) dt *= 2;
+      const c = 60 / dt - 70, b0 = Math.round(c), w = on[i].s * on[j].s / (j - i);
+      for (let b = Math.max(0, b0 - 3); b <= Math.min(110, b0 + 3); b++) h[b] += w * Math.exp(-((b - c) ** 2) / 2);
+    }
+  }
+  let m = 0, sum = 0;
+  for (let b = 0; b < 111; b++) {
+    const r = Math.log2((b + 70) / 120) / 0.9;
+    h[b] *= Math.exp(-0.5 * r * r);          // mild preference for dance tempos near 120
+    sum += h[b];
+    if (h[b] > h[m]) m = b;
+  }
+  if (!sum || h[m] < 3 * sum / 111) return 0;   // no clear peak
+  let x = m;
+  if (m > 0 && m < 110) {
+    const a = h[m - 1], c = h[m + 1], den = a - 2 * h[m] + c;
+    if (den) x += 0.5 * (a - c) / den;
+  }
+  return x + 70;
+}
+
+function updateTempo(now){
+  const d = det, bpm = tempoEstimate();
+  if (d.locked && d.hit < 0.3) { d.locked = false; d.stable = 0; }
+  if (!bpm) { if (!d.locked) d.stable = 0; return; }
+  const p = 60 / bpm;
+  if (d.period && Math.abs(p - d.period) / d.period < 0.04) { d.stable++; d.period += 0.25 * (p - d.period); }
+  else if (!d.locked) { d.period = p; d.stable = 0; }
+  if (d.locked || d.stable < 3) return;
+
+  // pick the phase that lines up best with the onsets of the last 4 s
+  const recent = d.onsets.filter(o => o.t > now - 4);
+  let best = null, bestScore = -1;
+  for (const a of recent) {
+    let score = 0;
+    for (const o of recent) {
+      let x = ((o.t - a.t) / d.period) % 1;
+      if (x < 0) x += 1;
+      x = Math.min(x, 1 - x) * d.period / 0.04;
+      score += o.s * Math.exp(-0.5 * x * x);
+    }
+    if (score > bestScore) { bestScore = score; best = a.t; }
+  }
+  if (best === null) return;
+  d.locked = true; d.hit = 0.6; d.confirmed = true;
+  d.lastBeat = best;
+  d.nextBeat = best + d.period;
+  while (d.nextBeat <= now) { d.lastBeat = d.nextBeat; d.nextBeat += d.period; }
+}
+
+function schedule(t){ det.queue.push(t + det.out); }
+
+function trackBeats(now){
+  const d = det;
+  analyse(now);
+  if (d.locked && now >= d.nextBeat) {
+    if (now - d.nextBeat < 0.1) emitBeat(d.nextBeat, false);
+    d.nextBeat += d.period;
+    while (d.nextBeat <= now) d.nextBeat += d.period;   // skip beats missed while the tab slept
+  }
+  let fire = false;
+  for (let i = d.queue.length - 1; i >= 0; i--) if (d.queue[i] <= now) { d.queue.splice(i, 1); fire = true; }
+  if (fire && now - d.lastFire > 0.09) { d.lastFire = now; lastFlash = now * 1000; flashColor = nextColor(); }
+
+  const s = d.locked ? baseStatus + ' · ' + Math.round(60 / d.period) + ' BPM' : baseStatus;
+  if ($('status').textContent !== s) $('status').textContent = s;
 }
 
 async function startMic(){
@@ -131,7 +304,8 @@ function startFile(file){
     const src = ctx.createMediaElementSource(audioEl);
     src.connect(analyser);
     analyser.connect(ctx.destination);
-    run('file', 'Playing ' + file.name);
+    songName = file.name;
+    run('file', 'Playing ' + songName);
     kick();
   } catch (e) {
     cleanup();
@@ -141,7 +315,9 @@ function startFile(file){
 
 function kick(){
   if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-  if (audioEl && audioEl.paused) audioEl.play().catch(() => { $('status').textContent = 'Tap the screen to start the song.'; });
+  if (audioEl && audioEl.paused) audioEl.play()
+    .then(() => { baseStatus = 'Playing ' + songName; })
+    .catch(() => { baseStatus = 'Tap the screen to start the song.'; });
 }
 
 function run(m, status){
@@ -151,8 +327,9 @@ function run(m, status){
   bar.hidden = false;
   $('sensRow').hidden = m === 'beat';
   $('rateRow').hidden = m !== 'beat';
-  $('status').textContent = status;
-  lastFlash = 0; avg = 0;
+  $('status').textContent = baseStatus = status;
+  lastFlash = 0;
+  det = m === 'beat' ? null : newDetector(m);
   try { const p = document.documentElement.requestFullscreen && document.documentElement.requestFullscreen(); if (p) p.catch(() => {}); } catch (e) {}
   try { if (navigator.wakeLock) navigator.wakeLock.request('screen').then(w => wake = w).catch(() => {}); } catch (e) {}
   showBar();
@@ -165,13 +342,7 @@ function frame(t){
     period = 1000 / Number($('rate').value);
     if (t - lastFlash >= period) { lastFlash = t; flashColor = nextColor(); }
   } else {
-    analyser.getByteTimeDomainData(buf);
-    let sum = 0;
-    for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
-    const rms = Math.sqrt(sum / buf.length);
-    const k = 2.4 - Number($('sens').value) * 0.13;
-    if (rms > avg * k && rms > 0.012 && t - lastFlash > 110) { lastFlash = t; flashColor = nextColor(); }
-    avg += (rms - avg) * 0.05;
+    trackBeats(t / 1000);
   }
   const on = lastFlash && t - lastFlash < Math.min(FLASH_MS, period / 2);
   stage.style.background = on ? flashColor : '#000';
@@ -185,7 +356,7 @@ function cleanup(){
   if (audioUrl) URL.revokeObjectURL(audioUrl);
   if (ctx) ctx.close().catch(() => {});
   if (wake) wake.release().catch(() => {});
-  stream = audioEl = audioUrl = ctx = analyser = wake = null;
+  stream = audioEl = audioUrl = ctx = analyser = wake = det = null;
   mode = null;
   stage.style.background = '#000';
 }
