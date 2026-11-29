@@ -116,6 +116,9 @@ function makeContext(){
    3. Beat lock: once the tempo is stable, flashes follow a predicted beat grid that each
       heard onset nudges back into phase. Predicted beats keep the strobe on time (no
       analysis lag) and carry it through quiet bars; the lock drops when beats stop landing.
+   4. Rolls: while locked, the high-band flux of the last two beats is checked against
+      8th/16th/32nd grids. Hits on a subdivision that are nearly as loud as the snare, with
+      quiet gaps between them, make the strobe flash on that subdivision until the roll ends.
    All times are seconds on the requestAnimationFrame clock. */
 function newDetector(m){
   const sr = ctx.sampleRate, bin = sr / analyser.fftSize, n = fbuf.length;
@@ -126,7 +129,8 @@ function newDetector(m){
     out: m === 'file' ? (ctx.outputLatency || 0) + (ctx.baseLatency || 0) : 0, // speaker delay
     lastT: 0, frames: 0, hist: [], o1: 0, o2: 0, t1: 0, thr1: 0, loud1: false,
     onsets: [], lastOnset: -1, tempoAt: 0, period: 0, stable: 0,
-    locked: false, lastBeat: 0, nextBeat: 0, confirmed: true, hit: 0, beatStr: 2, queue: [], lastFire: 0
+    locked: false, lastBeat: 0, nextBeat: 0, confirmed: true, hit: 0, beatStr: 2, queue: [], lastFire: 0,
+    hf: [], hfPeak: 0, rollAt: 0, rollDiv: 0, rollCand: 0, rollCnt: 0, rollBlock: 0, lastSub: 0, flashLen: FLASH_MS
   };
 }
 
@@ -150,7 +154,10 @@ function analyse(now){
     if (diff > 0) { if (i < d.lowB) low += diff; else high += diff; }
   }
   if (d.frames++ === 0) return;
-  const o = 0.65 * low / (d.lowB - d.lowA) + 0.35 * high / (d.highB - d.lowB);
+  const hv = high / (d.highB - d.lowB), o = 0.65 * low / (d.lowB - d.lowA) + 0.35 * hv;
+  d.hf.push({t: now - d.lag, v: hv});
+  while (d.hf[0].t < now - 2.5) d.hf.shift();
+  d.hfPeak = Math.max(d.hfPeak * 0.997, hv);    // snare/clap level, ~4 s half-life
 
   d.hist.push(o);
   if (d.hist.length > 90) d.hist.shift();   // ~1.5 s
@@ -171,6 +178,59 @@ function analyse(now){
   d.o2 = d.o1; d.o1 = o; d.t1 = now - d.lag; d.thr1 = thr; d.loud1 = loud;
 
   if (now - d.tempoAt > 0.25) { d.tempoAt = now; updateTempo(now); }
+  if (now - d.rollAt > 0.05) { d.rollAt = now; rollCheck(now); }
+}
+
+function peakNear(t, w){
+  const hf = det.hf;
+  let best = 0, nearest = 0, nd = 1;
+  for (let i = hf.length - 1; i >= 0; i--) {
+    const dt = hf[i].t - t;
+    if (dt < -w - 0.02) break;
+    if (Math.abs(dt) <= w && hf[i].v > best) best = hf[i].v;
+    if (Math.abs(dt) < nd) { nd = Math.abs(dt); nearest = hf[i].v; }
+  }
+  return best || nearest;
+}
+
+function rollCheck(now){
+  const d = det;
+  if (!d.locked) { d.rollDiv = d.rollCnt = 0; return; }
+  const P = d.period, end = now - d.lag - 0.03;
+  let found = 0;
+  for (const div of [8, 4, 2]) {
+    const step = P / div, w = Math.min(0.02, step / 4), stay = d.rollDiv === div;
+    // entering needs two beats of evidence; staying looks only at the last ~half beat so the
+    // strobe drops back to the beat as soon as the roll stops
+    // (a roll that speeds up switches to the faster grid on the same short look-back)
+    const span = stay || (d.rollDiv && div > d.rollDiv) ? Math.max(0.35 * P, 2 * step) : 2 * P;
+    let k = Math.floor((end - d.nextBeat) / step), on = 0, mid = 0, n = 0;
+    for (; d.nextBeat + k * step > end - span; k--) {
+      if (!(k & 1)) continue;                  // only the positions this speed adds (8ths: the "and"; 32nds: between 16ths)
+      const q = d.nextBeat + k * step;
+      on += peakNear(q, w); mid += peakNear(q - step / 2, w); n++;
+    }
+    if (!n) continue;
+    on /= n; mid /= n;
+    if (on > (stay ? 0.3 : div === 2 ? 0.55 : 0.4) * d.hfPeak && on > (stay ? 1.3 : 1.7) * mid) { found = div; break; }
+  }
+  if (found === d.rollDiv) d.rollCnt = 0;
+  else if (found && (d.rollDiv || now >= d.rollBlock)) {
+    if (d.rollDiv) d.rollDiv = found;        // already rolling: change speed straight away
+    else if (d.rollCand === found) { if (++d.rollCnt >= 2) d.rollDiv = found; }
+    else { d.rollCand = found; d.rollCnt = 1; }
+  } else if (!found && d.rollDiv) {
+    d.rollDiv = d.rollCnt = 0;
+    d.rollBlock = now + 2 * P;               // the look-back still holds the old roll
+  }
+}
+
+// the subdivision to flash on: the roll's, halved until it is at most 15 flashes a second
+function showDiv(){
+  const d = det;
+  let s = d.locked ? d.rollDiv : 0;
+  while (s > 1 && s / d.period > 15) s /= 2;
+  return s > 1 ? s : 0;
 }
 
 function onset(t, strength){
@@ -178,7 +238,9 @@ function onset(t, strength){
   d.onsets.push({t, s: Math.min(strength, 4)});
   while (d.onsets[0].t < t - 10) d.onsets.shift();
   if (!d.locked) { schedule(t); return; }
-  const tol = Math.max(0.04, 0.12 * d.period), early = t - d.nextBeat, late = t - d.lastBeat;
+  let tol = Math.max(0.04, 0.12 * d.period);
+  if (d.rollDiv) tol = Math.min(tol, d.period / d.rollDiv / 3);  // roll hits next to a beat must not drag the grid
+  const early = t - d.nextBeat, late = t - d.lastBeat;
   if (Math.abs(early) <= tol) {              // the coming beat, heard slightly ahead of the grid
     const beat = d.nextBeat + 0.5 * early;
     d.beatStr += 0.2 * (strength - d.beatStr);
@@ -189,7 +251,7 @@ function onset(t, strength){
     d.hit = d.hit * 0.8 + 0.2;
     d.beatStr += 0.2 * (strength - d.beatStr);
     d.nextBeat += 0.5 * late;
-  } else if (strength > Math.max(3, 1.5 * d.beatStr)) {
+  } else if (!d.rollDiv && strength > Math.max(3, 1.5 * d.beatStr)) {
     schedule(t);                             // only a hit clearly bigger than the beats flashes off the grid
   }
 }
@@ -273,11 +335,19 @@ function trackBeats(now){
     d.nextBeat += d.period;
     while (d.nextBeat <= now) d.nextBeat += d.period;   // skip beats missed while the tab slept
   }
+  const show = showDiv(), step = show ? d.period / show : 0;
+  if (show) {                                // roll: flash on every subdivision of the grid
+    const c = d.nextBeat - Math.ceil((d.nextBeat - now) / step) * step;
+    if (c > d.lastSub + step / 2) { d.lastSub = c; if (now - c < 0.05) schedule(c); }
+  }
+  // when the roll is faster than the cap, each flash stays on longer instead
+  d.flashLen = show ? step * 1000 * (d.rollDiv > show ? 0.75 : 0.45) : FLASH_MS;
   let fire = false;
   for (let i = d.queue.length - 1; i >= 0; i--) if (d.queue[i] <= now) { d.queue.splice(i, 1); fire = true; }
-  if (fire && now - d.lastFire > 0.09) { d.lastFire = now; lastFlash = now * 1000; flashColor = nextColor(); }
+  if (fire && now - d.lastFire > (show ? 0.6 * step : 0.09)) { d.lastFire = now; lastFlash = now * 1000; flashColor = nextColor(); }
 
-  const s = d.locked ? baseStatus + ' · ' + Math.round(60 / d.period) + ' BPM' : baseStatus;
+  const s = d.locked ? baseStatus + ' · ' + Math.round(60 / d.period) + ' BPM' +
+    (show ? ' · roll ' + {2: '8ths', 4: '16ths', 8: '32nds'}[d.rollDiv] : '') : baseStatus;
   if ($('status').textContent !== s) $('status').textContent = s;
 }
 
@@ -343,6 +413,7 @@ function frame(t){
     if (t - lastFlash >= period) { lastFlash = t; flashColor = nextColor(); }
   } else {
     trackBeats(t / 1000);
+    period = 2 * det.flashLen;
   }
   const on = lastFlash && t - lastFlash < Math.min(FLASH_MS, period / 2);
   stage.style.background = on ? flashColor : '#000';
